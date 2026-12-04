@@ -749,28 +749,29 @@ async def metadata_sync_loop():
 
 
 async def auction_discovery_loop():
-    """Periodically sample 1 page of live auctions (60 items, 1 request) to keep
-    active trader IDs warm for fast /hoard refreshes and grow user_id.csv."""
+    """Periodically sample 1 page of live auctions (60 items, 1 request) when
+    LUMINA_COOKIE is configured. Skips silently when unauthenticated."""
     await asyncio.sleep(30)
     while True:
-        try:
-            items = await collection_finder.fetch_live_auctions(page=0, page_size=60, priority=1)
-            if items:
-                pairs: list[tuple[str, str]] = []
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    seller = it.get("seller")
-                    if isinstance(seller, dict) and seller.get("id"):
-                        pairs.append((seller.get("name") or "unknown", str(seller["id"])))
-                    if it.get("topId"):
-                        pairs.append((it.get("topName") or "unknown", str(it["topId"])))
-                if pairs:
-                    added = await asyncio.to_thread(collection_finder.register_active_players, pairs)
-                    if added:
-                        print(f"👥  Auction discovery: +{added} new player(s) added to user_id.csv")
-        except Exception as e:
-            print(f"⚠️  auction_discovery_loop error: {e!r}")
+        if os.environ.get("LUMINA_COOKIE", "").strip():
+            try:
+                items = await collection_finder.fetch_live_auctions(page=0, page_size=60, priority=1)
+                if items:
+                    pairs: list[tuple[str, str]] = []
+                    for it in items:
+                        if not isinstance(it, dict):
+                            continue
+                        seller = it.get("seller")
+                        if isinstance(seller, dict) and seller.get("id"):
+                            pairs.append((seller.get("name") or "unknown", str(seller["id"])))
+                        if it.get("topId"):
+                            pairs.append((it.get("topName") or "unknown", str(it["topId"])))
+                    if pairs:
+                        added = await asyncio.to_thread(collection_finder.register_active_players, pairs)
+                        if added:
+                            print(f"👥  Auction discovery: +{added} new player(s) added to user_id.csv")
+            except Exception as e:
+                print(f"⚠️  auction_discovery_loop error: {e!r}")
         await asyncio.sleep(AUCTION_DISCOVERY_SECONDS)
 
 
@@ -2242,7 +2243,9 @@ async def cmd_stopall(interaction: discord.Interaction):
 # ── /find (with optional recent auction sale prices) ──────────────────────────
 
 async def _format_recent_sale_line(cid: str, by_rar: dict) -> str:
-    """Pick the highest populated chase rarity (LR -> UR -> SSR) and fetch recent auction sales."""
+    """Fetch recent auction sales only when LUMINA_COOKIE is set (avoids wasted 401s)."""
+    if not os.environ.get("LUMINA_COOKIE", "").strip():
+        return ""
     target_key = None
     for key in ("6", "7", "5"):
         if int(by_rar.get(key, 0) or 0) > 0:
