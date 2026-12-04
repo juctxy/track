@@ -32,8 +32,6 @@ import re
 import subprocess
 import tempfile
 import time
-import urllib.request
-from urllib.error import HTTPError, URLError
 
 import aiohttp
 import discord
@@ -47,14 +45,17 @@ load_dotenv()  # reads the .env file in this folder and loads it into os.environ
 from voice import setup_voice_commands  # /join, /leave — defined in their own file
 from say import setup_say_commands      # /say — defined in its own file
 from autoreact import setup_autoreact_commands  # /autoreact — defined in its own file 
-from owner_finder import FrameScanner, HoardScanner, KNOWN_FRAMES, OwnerFinder, parse_frame_targets  # /hoard and /frame scans
+from owner_finder import (FrameScanner, HoardScanner, KNOWN_FRAMES, OwnerFinder, banner_choices,
+                          normalize_banner, normalize_image_number, parse_frame_targets)  # /hoard and /frame scans
 # from AI import handle_ai_message        # AI auto-chat — defined in its own file
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
 BOT_TOKEN = os.environ.get("DISCORD_BOT_TOKEN")
-INTERVAL  = 3      # seconds between pool polls, per card
-SYNC_INTERVAL = 360000  # seconds between catalog syncs (~1 hour) — much less frequent than pool polling
+INTERVAL  = 20      # seconds between pool polls, per card
+SYNC_INTERVAL = 3600  # seconds between catalog syncs (1 hour) — much less frequent than pool polling
 
 # Max simultaneous pool-fetch requests in flight at once, across ALL tracked
 # cards. Combined with the per-card stagger in poll_loop(), this keeps our
@@ -63,10 +64,10 @@ SYNC_INTERVAL = 360000  # seconds between catalog syncs (~1 hour) — much less 
 # rate, so this is what actually reduces 429s (see fetch_pool + poll_loop).
 POOL_FETCH_CONCURRENCY = 3
 
-CONFIG_PATH    = "bot_config.json"  # stores the locked channel id per guild
-MONITORS_PATH  = "monitors.json"    # stores tracked cards + subscribers, survives restarts
-CARDS_CSV_PATH = "lumina_cards.csv" # local card catalog, appended to by catalog_sync_loop
-MAIN_PATH = "track4.py"  # used in /upload to show which file triggered the git push
+CONFIG_PATH    = os.path.join(BASE_DIR, "bot_config.json")  # stores the locked channel id per guild
+MONITORS_PATH  = os.path.join(BASE_DIR, "monitors.json")    # stores tracked cards + subscribers, survives restarts
+CARDS_CSV_PATH = os.path.join(BASE_DIR, "lumina_cards.csv") # local card catalog, appended to by catalog_sync_loop
+MAIN_REL_PATH  = os.path.basename(__file__)                 # git-synced script filename (relative to BASE_DIR)
 
 # ── Git sync (share data files between two people running the bot) ──────────
 #
@@ -78,21 +79,14 @@ MAIN_PATH = "track4.py"  # used in /upload to show which file triggered the git 
 GIT_AUTO_SYNC     = True   # flip to False to disable all git pull/push behavior
 GIT_PUSH_INTERVAL = 300    # seconds between periodic "push if changed" checks while running
 
-# Every path listed here gets committed+pushed together as one commit, and
-# pulled together at startup. Add more paths here if you want other files
-# synced the same way (e.g. bot_config.json), but keep .env OUT of this list
-# forever — see the git-history leak earlier in this conversation for why.
-GIT_SYNC_PATHS = [MONITORS_PATH, CARDS_CSV_PATH, MAIN_PATH]
+# Every path listed here (relative to BASE_DIR) gets committed+pushed together
+# as one commit, and pulled together at startup. Keep .env OUT of this list.
+GIT_SYNC_PATHS = ["monitors.json", "lumina_cards.csv", MAIN_REL_PATH]
 
 # Subset of GIT_SYNC_PATHS that should ALWAYS defer to whatever's on
 # GitHub when starting up — any local uncommitted edit to these gets
-# discarded before pulling, instead of being stashed-and-reapplied. These
-# are runtime data files nobody should be hand-editing between runs; if
-# you (or a test) left a stray edit sitting in one, it should lose to the
-# real synced state, not silently survive a pull. track4.py is
-# deliberately NOT in this list, since you might have genuine in-progress
-# code edits open when you start the bot.
-GIT_HARD_RESET_ON_PULL = [MONITORS_PATH, CARDS_CSV_PATH]
+# discarded before pulling, instead of being stashed-and-reapplied.
+GIT_HARD_RESET_ON_PULL = ["monitors.json", "lumina_cards.csv"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -241,7 +235,7 @@ def _git_push_monitors_sync(reason: str) -> None:
     # firing when nothing's new.
     changed_paths = []
     for path in GIT_SYNC_PATHS:
-        if not os.path.exists(path):
+        if not os.path.exists(os.path.join(BASE_DIR, path)):
             continue
         unchanged, _ = _run_git("diff", "--quiet", "--", path)
         # git diff --quiet exits 0 = no changes. _run_git's `ok` is True
@@ -548,6 +542,12 @@ def _load_cards_and_users_raw() -> tuple[dict, dict]:
 async def restore_monitors():
     """Called once on startup. Rebuilds the monitors dict from disk and
     restarts a poll_loop task for every card that was being tracked."""
+    for existing in monitors.values():
+        old_task = existing.get("task")
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+    monitors.clear()
+
     cards_raw, users_raw = _load_cards_and_users_raw()
 
     # Invert users_raw (user_id -> {card_id: entry}) back into the
@@ -665,6 +665,19 @@ card_catalog: dict[str, dict] = {}
 # _character_index[character.lower()] = [card_id, card_id, ...]  (for exact-name lookups)
 _character_index: dict[str, list[str]] = {}
 
+# Pre-sorted deduplicated (lower, display) pairs for instant /hoard autocomplete
+_unique_characters: list[tuple[str, str]] = []
+_unique_series: list[tuple[str, str]] = []
+_catalog_sync_lock = asyncio.Lock()
+
+
+def _rebuild_autocomplete_indexes() -> None:
+    global _unique_characters, _unique_series
+    chars = sorted({rec["character"] for rec in card_catalog.values() if rec.get("character")}, key=str.lower)
+    sers  = sorted({rec["series"] for rec in card_catalog.values() if rec.get("series")}, key=str.lower)
+    _unique_characters = [(c.lower(), c) for c in chars]
+    _unique_series     = [(s.lower(), s) for s in sers]
+
 
 def _split_name(name: str) -> tuple[str, int | None]:
     """Split a CSV 'name' like 'Jessica #3' into ('Jessica', 3).
@@ -727,6 +740,7 @@ def load_card_catalog():
     except (FileNotFoundError, OSError, csv.Error) as e:
         print(f"⚠️  Couldn't load {CARDS_CSV_PATH}: {e!r} (name search will return no results)")
     card_catalog, _character_index = catalog, index
+    _rebuild_autocomplete_indexes()
 
 
 def lookup_card_by_id(card_id: str) -> dict | None:
@@ -850,16 +864,20 @@ def _parse_card_item(item: dict) -> dict | None:
     return {"id": cid, "character": character, "image": image, "series": series}
 
 
-def fetch_card_list_page(page: int, page_size: int = 100) -> list[dict] | None:
-    """Fetch one page of the card catalog. Returns a list of raw (unparsed)
-    API items, or None on a network/parse failure."""
+async def fetch_card_list_page(page: int, page_size: int = 100) -> list[dict] | None:
+    """Fetch one page of the card catalog via the shared aiohttp session.
+    Returns a list of raw (unparsed) API items, or None on network/parse failure."""
     url = f"{CARDS_LIST_URL}?page={page}&pageSize={page_size}"
+    session = await get_http_session()
     try:
-        req  = urllib.request.Request(url, headers=HEADERS)
-        resp = urllib.request.urlopen(req, timeout=15)
-        data = json.loads(resp.read().decode())
-        return _unwrap_card_list(data)
-    except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError):
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            if resp.status != 200:
+                print(f"⚠️  fetch_card_list_page HTTP {resp.status} on page {page}")
+                return None
+            data = await resp.json(content_type=None)
+            return _unwrap_card_list(data)
+    except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError, ValueError) as e:
+        print(f"⚠️  fetch_card_list_page failed on page {page}: {e!r}")
         return None
 
 
@@ -893,65 +911,63 @@ def _append_cards_to_csv(new_cards: list[dict]):
             writer.writerow([rec["id"], name, rec["series"]])
 
 
-def sync_new_cards(max_pages: int = 50, page_size: int = 100) -> tuple[int, str]:
+async def sync_new_cards(max_pages: int = 50, page_size: int = 100) -> tuple[int, str]:
     """Scrape from the site's newest cards down to whatever id we already
-    have, and append anything new to lumina_cards.csv. Assumes page 1 lists
-    the most recently added cards first (newest → oldest) — matching how
-    the existing CSV happens to be sorted. Runs synchronously; call it from
-    an executor thread, not directly on the event loop.
+    have, and append anything new to lumina_cards.csv. Guarded by a lock so
+    /synccards and catalog_sync_loop cannot overlap and write duplicate rows.
 
     Returns (num_added, message).
     """
-    local_max_id = max((int(cid) for cid in card_catalog), default=0)
+    async with _catalog_sync_lock:
+        local_max_id = max((int(cid) for cid in card_catalog if cid.isdigit()), default=0)
 
-    new_cards: list[dict] = []
-    seen_ids: set[str] = set()
-    caught_up = False
+        new_cards: list[dict] = []
+        seen_ids: set[str] = set()
+        caught_up = False
 
-    for page in range(1, max_pages + 1):
-        items = fetch_card_list_page(page, page_size=page_size)
-        if items is None:
-            return len(new_cards), f"⚠️ Network/parse error fetching page {page} — stopped early."
-        if not items:
-            break  # ran out of pages
+        for page in range(1, max_pages + 1):
+            items = await fetch_card_list_page(page, page_size=page_size)
+            if items is None:
+                return len(new_cards), f"⚠️ Network/parse error fetching page {page} — stopped early."
+            if not items:
+                break  # ran out of pages
 
-        for raw in items:
-            rec = _parse_card_item(raw)
-            if rec is None:
-                continue
-            rec["character_lower"] = rec["character"].lower()
-            cid = int(rec["id"])
-            if cid <= local_max_id:
-                caught_up = True
-                continue
-            if rec["id"] not in card_catalog and rec["id"] not in seen_ids:
-                seen_ids.add(rec["id"])
-                new_cards.append(rec)
+            for raw in items:
+                rec = _parse_card_item(raw)
+                if rec is None:
+                    continue
+                rec["character_lower"] = rec["character"].lower()
+                cid = int(rec["id"])
+                if cid <= local_max_id:
+                    caught_up = True
+                    continue
+                if rec["id"] not in card_catalog and rec["id"] not in seen_ids:
+                    seen_ids.add(rec["id"])
+                    new_cards.append(rec)
 
-        if caught_up:
-            break
+            if caught_up:
+                break
 
-    if new_cards:
-        _append_cards_to_csv(new_cards)
-        for rec in new_cards:
-            card_catalog[rec["id"]] = rec
-            _character_index.setdefault(rec["character"].lower(), []).append(rec["id"])
+        if new_cards:
+            await asyncio.to_thread(_append_cards_to_csv, new_cards)
+            for rec in new_cards:
+                card_catalog[rec["id"]] = rec
+                _character_index.setdefault(rec["character"].lower(), []).append(rec["id"])
+            _rebuild_autocomplete_indexes()
 
-    return len(new_cards), (
-        f"✅ Added {len(new_cards)} new card(s)." if new_cards
-        else "ℹ️ No new cards found (already up to date)."
-    )
+        return len(new_cards), (
+            f"✅ Added {len(new_cards)} new card(s)." if new_cards
+            else "ℹ️ No new cards found (already up to date)."
+        )
 
 
 async def catalog_sync_loop():
-    """Background task: re-scrape the card list roughly once an hour and
-    append anything new to lumina_cards.csv. Much less frequent than the
-    per-card 3s pool polling — this is just keeping the name/id catalog
-    fresh, not watching for pool changes."""
+    """Background task: re-scrape the card list once an hour and append
+    anything new to lumina_cards.csv."""
     while True:
         await asyncio.sleep(SYNC_INTERVAL)
         try:
-            count, msg = await asyncio.get_running_loop().run_in_executor(None, sync_new_cards)
+            count, msg = await sync_new_cards()
             if count:
                 print(f"📚  Catalog sync: {msg}")
         except Exception as e:
@@ -1068,9 +1084,45 @@ async def poll_loop(card_id: str, client: discord.Client):
 
 # ── Discord bot ───────────────────────────────────────────────────────────────
 
+class TrackBotClient(discord.Client):
+    def __init__(self, *, intents: discord.Intents):
+        super().__init__(intents=intents)
+        self._daemon_tasks: list[asyncio.Task] = []
+
+    async def setup_hook(self) -> None:
+        """Runs ONCE per process before connecting to the Discord gateway,
+        avoiding duplicate poll/sync tasks on gateway reconnects."""
+        load_config()
+        load_card_catalog()
+        await get_http_session()
+        await restore_monitors()
+        await tree.sync()
+        self._daemon_tasks = [
+            self.loop.create_task(catalog_sync_loop()),
+            self.loop.create_task(monitors_autosave_loop()),
+            self.loop.create_task(git_sync_loop()),
+        ]
+        print(f"⏱️  Polling every {INTERVAL}s (staggered), max {POOL_FETCH_CONCURRENCY} concurrent pool fetches, "
+              f"syncing card catalog every {SYNC_INTERVAL}s")
+
+    async def close(self) -> None:
+        global _http_session
+        for t in self._daemon_tasks:
+            t.cancel()
+        for mon in list(monitors.values()):
+            t = mon.get("task")
+            if t is not None:
+                t.cancel()
+        if _monitors_dirty:
+            await save_monitors()
+        if _http_session is not None and not _http_session.closed:
+            await _http_session.close()
+        await super().close()
+
+
 intents = discord.Intents.default()
 intents.message_content = True  # required to read message text for AUTO_RESPONSES below
-client  = discord.Client(intents=intents)
+client  = TrackBotClient(intents=intents)
 tree    = app_commands.CommandTree(client)
 
 
@@ -1087,21 +1139,26 @@ AUTO_RESPONSES: dict[str, str] = {
     "<@&1524388897973473450>": "https://tenor.com/l1hv4rqfPJP.gif",
     # "your trigger text here": "your reply text here",
 }
+_AUTO_RESPONSES_NORM: dict[str, str] = {k.strip().casefold(): v for k, v in AUTO_RESPONSES.items()}
+
+
+@client.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+    if not _AUTO_RESPONSES_NORM:
+        return
+    reply = _AUTO_RESPONSES_NORM.get(message.content.strip().casefold())
+    if reply is not None and is_allowed_channel_for_message(message):
+        try:
+            await message.channel.send(reply)
+        except discord.HTTPException:
+            pass
 
 
 @client.event
 async def on_ready():
-    load_config()
-    load_card_catalog()
-    await get_http_session()
-    await restore_monitors()
-    await tree.sync()
-    client.loop.create_task(catalog_sync_loop())
-    client.loop.create_task(monitors_autosave_loop())
-    client.loop.create_task(git_sync_loop())
     print(f"✅  Bot ready: {client.user}")
-    print(f"⏱️  Polling every {INTERVAL}s (staggered), max {POOL_FETCH_CONCURRENCY} concurrent pool fetches, "
-          f"syncing card catalog every {SYNC_INTERVAL}s")
 
 
 
@@ -1204,11 +1261,8 @@ async def is_bot_owner(user: discord.abc.User) -> bool:
     return user.id in _cached_owner_ids
 
 
-# ── /join, /leave (registered from voice_feature.py) ────────────────────────────
-# Kept in its own file so voice behavior can be edited without touching this
-# one. is_admin is still passed through for signature compatibility, but
-# /join and /leave no longer check it — they're open to everyone.
-setup_voice_commands(tree, is_admin)
+# ── /join, /leave (registered from voice.py) ─────────────────────────────────
+setup_voice_commands(tree, is_admin, enforce_channel_lock)
 
 # ── /say (registered from say.py) ────────────────────────────────────────────
 # Same pattern as voice_feature.py above — kept in its own file, wired in with
@@ -1325,17 +1379,23 @@ async def cmd_upload(interaction: discord.Interaction):
 
 # ── /synccards (admin) ────────────────────────────────────────────────────────
 
-@tree.command(name="synccards", description="Re-scrape luminabot.net for newly added cards right now")
+@tree.command(name="synccards", description="(Admin) Re-scrape luminabot.net for newly added cards right now")
 async def cmd_synccards(interaction: discord.Interaction):
-    await interaction.response.defer(ephemeral=False)
+    if not is_admin(interaction) and not await is_bot_owner(interaction.user):
+        await interaction.response.send_message(
+            "🚫 Only server administrators or the bot owner can use this command.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
     before = len(card_catalog)
-    count, msg = await asyncio.get_running_loop().run_in_executor(None, sync_new_cards)
+    count, msg = await sync_new_cards()
     await interaction.followup.send(
         f"{msg}\n📚 Catalog now has **{len(card_catalog)}** card(s) (was {before}).\n"
         + ("If this keeps returning 0 even when you know new cards exist, the API's response "
            "shape may not match what `_parse_card_item()` expects — check the bot's console log."
            if count == 0 else ""),
-        ephemeral=False
+        ephemeral=True
     )
 
 
@@ -1577,11 +1637,11 @@ async def cmd_monitor(
         return
 
     on_labels = []
-    if alert_r:   on_labels.append("🟦 R")
-    if alert_sr:  on_labels.append("🟪 SR")
-    if alert_ssr: on_labels.append("🟨 SSR")
-    if alert_ur:  on_labels.append("🟥 UR")
-    if alert_lr:  on_labels.append("🌈 LR")
+    if alert_r:   on_labels.append(f"{RARITIES['3'][1]} R")
+    if alert_sr:  on_labels.append(f"{RARITIES['4'][1]} SR")
+    if alert_ssr: on_labels.append(f"{RARITIES['5'][1]} SSR")
+    if alert_ur:  on_labels.append(f"{RARITIES['7'][1]} UR")
+    if alert_lr:  on_labels.append(f"{RARITIES['6'][1]} LR")
 
     user_id   = str(interaction.user.id)
     note_line = f"📝 Note: **{note}**\n" if note else ""
@@ -1641,11 +1701,12 @@ def _hoard_embed(result: dict, page: int) -> discord.Embed:
         for index, row in enumerate(board[start:start + 10], start=1)
     ] or ["No public collections matched this search."]
     r_display = search.get("rarity") or "All Rarities"
-    b_display = search.get("banner") or "All Banners"
+    b_display = search.get("banner") or "All Banners (Permanent + Limited)"
+    i_display = f"Image #{search['image_number']}" if search.get("image_number") else "All Images"
     embed = discord.Embed(
         title="🏆 HOARD LEADERBOARD",
         description=(f"**{search['character']}** — **{search['series']}**\n"
-                     f"{r_display} | {b_display}\n\n" + "\n".join(lines)),
+                     f"{r_display} | {b_display} | {i_display}\n\n" + "\n".join(lines)),
         colour=discord.Colour.gold(),
         timestamp=datetime.fromtimestamp(result.get("updated_at", time.time()), tz=timezone.utc),
     )
@@ -1688,16 +1749,26 @@ async def _hoard_character_autocomplete(_interaction: discord.Interaction, curre
     needle = current.strip().lower()
     if len(needle) < 2:
         return []
-    names = sorted({card["character"] for card in card_catalog.values() if needle in card["character"].lower()}, key=str.lower)
-    return [app_commands.Choice(name=name[:100], value=name) for name in names[:25]]
+    choices: list[app_commands.Choice[str]] = []
+    for low, name in _unique_characters:
+        if needle in low:
+            choices.append(app_commands.Choice(name=name[:100], value=name[:100]))
+            if len(choices) >= 25:
+                break
+    return choices
 
 
 async def _hoard_series_autocomplete(_interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
     needle = current.strip().lower()
     if len(needle) < 2:
         return []
-    series = sorted({card["series"] for card in card_catalog.values() if needle in card["series"].lower()}, key=str.lower)
-    return [app_commands.Choice(name=name[:100], value=name) for name in series[:25]]
+    choices: list[app_commands.Choice[str]] = []
+    for low, name in _unique_series:
+        if needle in low:
+            choices.append(app_commands.Choice(name=name[:100], value=name[:100]))
+            if len(choices) >= 25:
+                break
+    return choices
 
 
 async def _hoard_rarity_autocomplete(_interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
@@ -1708,10 +1779,28 @@ async def _hoard_rarity_autocomplete(_interaction: discord.Interaction, current:
 
 
 async def _hoard_banner_autocomplete(_interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
-    banners = ["Permanent", "Limited", "Event"]
-    needle = current.strip().lower()
-    matches = [b for b in banners if needle in b.lower()] if needle else banners
-    return [app_commands.Choice(name=b, value=b) for b in matches[:25]]
+    # Permanent + every limited banner (list lives in owner_finder.BANNERS)
+    return [app_commands.Choice(name=b, value=b) for b in banner_choices(current)]
+
+
+def _available_images(character: str, series: str) -> list[int]:
+    """Image numbers that exist in lumina_cards.csv for this character + series."""
+    c_ids = _character_index.get(character.strip().lower(), [])
+    s_ = series.strip().casefold()
+    return sorted({card_catalog[cid]["image"] for cid in c_ids
+                   if card_catalog[cid]["image"] is not None
+                   and card_catalog[cid]["series"].casefold() == s_})
+
+
+async def _hoard_image_autocomplete(interaction: discord.Interaction, current: str) -> list[app_commands.Choice[str]]:
+    ns = interaction.namespace
+    character = (getattr(ns, "character", None) or "").strip()
+    series = (getattr(ns, "series", None) or "").strip()
+    if not character or not series:
+        return []
+    needle = current.strip().lstrip("#")
+    nums = [str(n) for n in _available_images(character, series) if str(n).startswith(needle)]
+    return [app_commands.Choice(name=f"Image #{n}", value=n) for n in nums[:25]]
 
 
 @tree.command(name="hoard", description="Rank public collections for a character search")
@@ -1719,35 +1808,49 @@ async def _hoard_banner_autocomplete(_interaction: discord.Interaction, current:
     character="Character name",
     series="Series name",
     rarity="Optional: R, SR, SSR, UR, or LR (leave empty for all rarities)",
-    banner="Optional: Permanent, Limited, Event (leave empty for all banners)"
+    banner="Optional: Permanent or a limited banner (leave empty for permanent + all limited banners)",
+    image_number="Optional: image/artwork number (leave empty for all images)"
 )
 async def cmd_hoard(
     interaction: discord.Interaction,
     character: str,
     series: str,
     rarity: str | None = None,
-    banner: str | None = None
+    banner: str | None = None,
+    image_number: str | None = None
 ):
     if not await enforce_channel_lock(interaction):
         return
     character, series = character.strip(), series.strip()
     rarity_clean = (rarity or "").strip().upper()
-    banner_clean = (banner or "").strip().capitalize()
+    banner_clean = normalize_banner(banner)      # "" = permanent + all limited banners
     if rarity_clean in ("ALL", "ANY"):
         rarity_clean = ""
-    if banner_clean.upper() in ("ALL", "ANY"):
-        banner_clean = ""
+    try:
+        image_clean = normalize_image_number(image_number)   # "" = all images
+    except ValueError:
+        await interaction.response.send_message("⚠️ Image number must be a whole number (e.g. `10`), or leave it empty for all images.", ephemeral=True)
+        return
     if not character or not series:
         await interaction.response.send_message("⚠️ Character and series are required.", ephemeral=True)
         return
     if rarity_clean and rarity_clean not in HOARD_RARITIES:
         await interaction.response.send_message("⚠️ Rarity must be one of: R, SR, SSR, UR, LR (or leave empty for all rarities).", ephemeral=True)
         return
-    match = next((card for card in card_catalog.values() if card["character"].casefold() == character.casefold() and card["series"].casefold() == series.casefold()), None)
+    candidate_ids = _character_index.get(character.lower(), [])
+    match = next((card_catalog[cid] for cid in candidate_ids if card_catalog[cid]["series"].casefold() == series.casefold()), None)
     if match is None:
         await interaction.response.send_message("⚠️ That character and series do not match an entry in `lumina_cards.csv`. Use the suggestions to choose a valid pair.", ephemeral=True)
         return
     character, series = match["character"], match["series"]
+    if image_clean:
+        available = _available_images(character, series)
+        if available and int(image_clean) not in available:
+            shown = ", ".join(str(n) for n in available[:30])
+            await interaction.response.send_message(
+                f"⚠️ **{character}** has no image #{image_clean} in `lumina_cards.csv`. Available: {shown}",
+                ephemeral=True)
+            return
     await interaction.response.defer(thinking=True)
 
     last_edit = 0.0
@@ -1763,12 +1866,13 @@ async def cmd_hoard(
         found = info["found"]
         pct = (scanned / total * 100) if total else 0.0
         r_label = rarity_clean or "All Rarities"
-        b_label = banner_clean or "All Banners"
+        b_label = banner_clean or "All Banners (Permanent + Limited)"
+        i_label = f"Image #{image_clean}" if image_clean else "All Images"
         embed = discord.Embed(
             title="⏳ Scanning Collections for Hoard Leaderboard...",
             description=(
                 f"**{character}** — **{series}**\n"
-                f"{r_label} | {b_label}\n\n"
+                f"{r_label} | {b_label} | {i_label}\n\n"
                 f"📊 **Progress**: `{scanned:,} / {total:,}` ({pct:.1f}%)\n"
                 f"👥 **Collectors Found**: `{found}`\n"
                 f"⚡ **Speed**: `{info['rps']:.1f} req/s`\n\n"
@@ -1784,7 +1888,7 @@ async def cmd_hoard(
     try:
         result = await hoard_scanner.search(
             character=character, series=series, rarity=rarity_clean, banner=banner_clean,
-            on_progress=on_progress
+            image_number=image_clean, on_progress=on_progress
         )
     except Exception as exc:
         print(f"⚠️  /hoard failed: {exc!r}")
@@ -1798,7 +1902,14 @@ async def cmd_hoard(
         return
 
     view = HoardLeaderboardView(result, interaction.user.id)
-    note = " (cached result)" if result.get("cache_hit") else (" — partial results; failed accounts will be retried next time" if result.get("status") != "complete" else "")
+    if result.get("cache_hit"):
+        note = " (cached result)"
+    elif result.get("blocked"):
+        note = " — stopped early due to repeated HTTP 403 refusals (check LUMINA_COOKIE)"
+    elif result.get("status") != "complete":
+        note = " — partial results; failed accounts will be retried next time"
+    else:
+        note = ""
     content = f"Hoard search complete{note}."
     embed = _hoard_embed(result, 0)
     try:
@@ -1828,6 +1939,11 @@ async def cmd_hoard_rarity_autocomplete(interaction: discord.Interaction, curren
 @cmd_hoard.autocomplete("banner")
 async def cmd_hoard_banner_autocomplete(interaction: discord.Interaction, current: str):
     return await _hoard_banner_autocomplete(interaction, current)
+
+
+@cmd_hoard.autocomplete("image_number")
+async def cmd_hoard_image_autocomplete(interaction: discord.Interaction, current: str):
+    return await _hoard_image_autocomplete(interaction, current)
 
 
 # ── /frame ──────────────────────────────────────────────────────────────────
@@ -1960,7 +2076,14 @@ async def cmd_frame(interaction: discord.Interaction, frame: str):
         return
 
     view = FrameLeaderboardView(result, interaction.user.id)
-    note = " (cached result)" if result.get("cache_hit") else (" — partial results; failed accounts will be retried next time" if result.get("status") != "complete" else "")
+    if result.get("cache_hit"):
+        note = " (cached result)"
+    elif result.get("blocked"):
+        note = " — stopped early due to repeated HTTP 403 refusals (check LUMINA_COOKIE)"
+    elif result.get("status") != "complete":
+        note = " — partial results; failed accounts will be retried next time"
+    else:
+        note = ""
     content = f"Frame search complete{note}."
     embed = _frame_embed(result, 0)
     try:
@@ -2002,11 +2125,11 @@ async def cmd_status(interaction: discord.Interaction):
         note   = prefs.get("note", "")
 
         on_labels = []
-        if prefs.get("alert_r"):   on_labels.append("🟦 R")
-        if prefs.get("alert_sr"):  on_labels.append("🟪 SR")
-        if prefs.get("alert_ssr"): on_labels.append("🟨 SSR")
-        if prefs.get("alert_ur"):  on_labels.append("🟥 UR")
-        if prefs.get("alert_lr"):  on_labels.append("🌈 LR")
+        if prefs.get("alert_r"):   on_labels.append(f"{RARITIES['3'][1]} R")
+        if prefs.get("alert_sr"):  on_labels.append(f"{RARITIES['4'][1]} SR")
+        if prefs.get("alert_ssr"): on_labels.append(f"{RARITIES['5'][1]} SSR")
+        if prefs.get("alert_ur"):  on_labels.append(f"{RARITIES['7'][1]} UR")
+        if prefs.get("alert_lr"):  on_labels.append(f"{RARITIES['6'][1]} LR")
 
         note_line   = f" — 📝 *{note}*" if note else ""
         card_label_ = mon.get("label") or f"Card #{card_id}"
@@ -2320,6 +2443,8 @@ if __name__ == "__main__":
     try:
         client.run(BOT_TOKEN)
     finally:
+        if _monitors_dirty:
+            _save_monitors_sync()
         # Runs on Ctrl+C, /stop-the-process, or a clean discord.py shutdown —
         # NOT on kill -9 or a hard crash, which is what git_sync_loop's
         # periodic push is for. This is the "hand the baton back" push.
