@@ -52,6 +52,7 @@ from owner_finder import (
     normalize_image_number,
     parse_frame_targets,
 )
+from novel_tracker import setup_novel_commands
 from petit_planet import setup_petit_commands
 from say import setup_say_commands
 from voice import setup_voice_commands
@@ -1085,6 +1086,7 @@ class TrackBotClient(discord.Client):
         restore_monitors()
         monitor_scheduler.start(self.loop, self)
         petit_manager.start(self.loop)
+        novel_manager.start(self.loop)
         await tree.sync()
         self._daemon_tasks = [
             self.loop.create_task(metadata_sync_loop()),
@@ -1101,6 +1103,7 @@ class TrackBotClient(discord.Client):
         global _http_session
         monitor_scheduler.stop()
         await petit_manager.stop()
+        await novel_manager.stop()
         for t in self._daemon_tasks:
             t.cancel()
         if _monitors_dirty:
@@ -1236,6 +1239,7 @@ setup_voice_commands(tree, is_admin, enforce_channel_lock)
 setup_say_commands(tree, is_admin)
 setup_autoreact_commands(tree, is_admin, client)
 petit_manager = setup_petit_commands(tree, client, enforce_channel_lock, is_admin)
+novel_manager = setup_novel_commands(tree, client, enforce_channel_lock, is_admin)
 
 
 # ── Admin & Telemetry Commands ────────────────────────────────────────────────
